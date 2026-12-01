@@ -25,7 +25,9 @@ const CONFIG = {
     activityTypes: 'activity_types',
     schedules: 'schedule_entries',
     notes: 'notes',
-    noteSubtests: 'note_subtests'
+    noteSubtests: 'note_subtests',
+    vocabularies: 'vocabularies',
+    vocabularySynonyms: 'vocabulary_synonyms'
   },
 
   ID_FIELDS: {
@@ -35,13 +37,19 @@ const CONFIG = {
     sessionSubtests: 'session_subtest_id',
     schedules: 'schedule_id',
     notes: 'note_id',
-    noteSubtests: 'note_subtest_id'
+    noteSubtests: 'note_subtest_id',
+    vocabularies: 'vocabulary_id',
+    vocabularySynonyms: 'synonym_id'
   },
 
   SUBTESTS: ['PU', 'PPU', 'PBM', 'PK', 'LBI', 'LBE', 'PM'],
   NOTE_CATEGORIES: ['UTBK', 'RANDOM'],
   NOTES_DEFAULT_PER_PAGE: 10,
   NOTES_MAX_PER_PAGE: 50,
+  VOCABULARIES_DEFAULT_PER_PAGE: 20,
+  VOCABULARIES_MAX_PER_PAGE: 100,
+  VOCABULARY_LANGUAGES: ['EN', 'ID'],
+  VOCABULARY_PARTS_OF_SPEECH: ['VERB', 'NOUN', 'ADJ', 'ADV'],
   IDEMPOTENCY_SHEET: '_request_ledger'
 };
 const IDEMPOTENCY_HEADERS = [
@@ -223,6 +231,29 @@ function routeAction_(action, p) {
         p.request_id,
         { note_id: p.note_id },
         () => deleteNoteIfExists_(p.note_id)
+      );
+
+    // PERSONAL VOCABULARY
+    case 'listVocabularies':
+      return listVocabularies_(p);
+
+    case 'getVocabulary':
+      return getVocabulary_(p.vocabulary_id);
+
+    case 'saveVocabulary':
+      return withWriteIdempotency_(
+        'saveVocabulary',
+        p.request_id,
+        p.data || {},
+        () => saveVocabulary_(p.vocabulary_id, p.data || {}, true)
+      );
+
+    case 'deleteVocabulary':
+      return withWriteIdempotency_(
+        'deleteVocabulary',
+        p.request_id,
+        { vocabulary_id: p.vocabulary_id },
+        () => deleteVocabularyIfExists_(p.vocabulary_id)
       );
 
     default:
@@ -536,11 +567,13 @@ function getIdempotencyEntityId_(action, result) {
     saveSession: 'session_id',
     saveScheduleEntry: 'schedule_id',
     saveNote: 'note_id',
+    saveVocabulary: 'vocabulary_id',
     deleteApplication: 'id',
     deleteTryout: 'id',
     deleteSession: 'id',
     deleteScheduleEntry: 'id',
-    deleteNote: 'note_id'
+    deleteNote: 'note_id',
+    deleteVocabulary: 'vocabulary_id'
   };
   const field = fields[action];
   return field && result ? String(result[field] || '') : '';
@@ -557,6 +590,7 @@ function getIdempotentResult_(action, entityId) {
   }
 
   if (action === 'saveNote') return getNote_(entityId);
+  if (action === 'saveVocabulary') return getVocabulary_(entityId);
   if (action === 'saveSession') {
     const session = listSessions_({}).find(item => item.session_id === entityId);
     if (session) return session;
@@ -1472,28 +1506,395 @@ function deleteNoteIfExists_(noteId) {
 }
 
 /* =====================================================
-   13. INITIAL SETUP CHECK
+   13. PERSONAL VOCABULARY
+===================================================== */
+
+function validateVocabularyInput_(input) {
+  const data = Object.assign({}, input);
+  data.language = String(data.language || '').trim().toUpperCase();
+  data.word = String(data.word || '').trim();
+  data.definition = String(data.definition || '').trim();
+  data.part_of_speech = String(data.part_of_speech || '').trim().toUpperCase();
+  data.example_sentence = String(data.example_sentence || '').trim();
+
+  if (!CONFIG.VOCABULARY_LANGUAGES.includes(data.language)) {
+    throw new Error('Invalid vocabulary language.');
+  }
+  if (!data.word) throw new Error('word is required.');
+  if (!data.definition) throw new Error('definition is required.');
+  if (!CONFIG.VOCABULARY_PARTS_OF_SPEECH.includes(data.part_of_speech)) {
+    throw new Error('Invalid part_of_speech.');
+  }
+  if (!Array.isArray(data.synonyms)) throw new Error('synonyms must be an array.');
+
+  const seen = {};
+  data.synonyms = data.synonyms
+    .map(value => String(value || '').trim())
+    .filter(value => {
+      if (!value) return false;
+      const key = value.toLowerCase();
+      if (seen[key]) return false;
+      seen[key] = true;
+      return true;
+    });
+
+  return data;
+}
+
+function readVocabularySheet_(key) {
+  const sheet = getSheet_(key);
+  const lastColumn = sheet.getLastColumn();
+  if (lastColumn < 1) {
+    throw new Error('No headers found in ' + sheet.getName());
+  }
+
+  const lastRow = sheet.getLastRow();
+  const endRow = Math.max(lastRow, CONFIG.HEADER_ROW);
+  const values = sheet.getRange(
+    CONFIG.HEADER_ROW,
+    1,
+    endRow - CONFIG.HEADER_ROW + 1,
+    lastColumn
+  ).getValues();
+  const headers = values[0].map(value => String(value).trim());
+  const rows = values.slice(1).reduce((records, row, index) => {
+    if (row.some(value => value !== '' && value !== null)) {
+      records.push({
+        rowNumber: CONFIG.DATA_START_ROW + index,
+        record: rowToObject_(headers, row)
+      });
+    }
+    return records;
+  }, []);
+
+  return { sheet, headers, rows };
+}
+
+function getVocabularyRecords_(key) {
+  return readVocabularySheet_(key).rows.map(item => item.record);
+}
+
+function getVocabularySynonyms_(vocabularyId, synonymRecords) {
+  const records = synonymRecords === undefined
+    ? getVocabularyRecords_('vocabularySynonyms')
+    : synonymRecords;
+
+  const synonymsByVocabularyId = indexVocabularySynonyms_(records);
+  return synonymsByVocabularyId[String(vocabularyId)] || [];
+}
+
+function enrichVocabulary_(item, synonymRecords) {
+  const result = Object.assign({}, item);
+  result.synonyms = getVocabularySynonyms_(item.vocabulary_id, synonymRecords);
+  return result;
+}
+
+function indexVocabularySynonyms_(synonymRecords) {
+  const synonymsByVocabularyId = Object.create(null);
+
+  synonymRecords.forEach(item => {
+    const vocabularyId = String(item.vocabulary_id || '');
+    if (!synonymsByVocabularyId[vocabularyId]) {
+      synonymsByVocabularyId[vocabularyId] = [];
+    }
+    synonymsByVocabularyId[vocabularyId].push({
+      synonym: String(item.synonym || '').trim(),
+      sortOrder: Number(item.sort_order || 0)
+    });
+  });
+
+  Object.keys(synonymsByVocabularyId).forEach(vocabularyId => {
+    synonymsByVocabularyId[vocabularyId].sort((a, b) => a.sortOrder - b.sortOrder);
+    synonymsByVocabularyId[vocabularyId] = synonymsByVocabularyId[vocabularyId]
+      .map(item => item.synonym)
+      .filter(Boolean);
+  });
+
+  return synonymsByVocabularyId;
+}
+
+function logVocabularyTiming_(action, timings) {
+  if (typeof console !== 'undefined' && console.log) {
+    console.log('Vocabulary performance ' + JSON.stringify({
+      action: action,
+      durations_ms: timings
+    }));
+  }
+}
+
+function alphabetOf_(word) {
+  const first = String(word || '').trim().charAt(0).toUpperCase();
+  return /^[A-Z]$/.test(first) ? first : '#';
+}
+
+function listVocabularies_(p) {
+  const requestStart = Date.now();
+  const language = String(p.language || 'EN').trim().toUpperCase();
+  if (!CONFIG.VOCABULARY_LANGUAGES.includes(language)) {
+    throw new Error('Invalid vocabulary language.');
+  }
+  const search = String(p.search || '').trim().toLowerCase();
+  const letter = String(p.letter || '').trim().toUpperCase();
+  if (letter && !/^[A-Z]$/.test(letter)) throw new Error('Invalid letter filter.');
+
+  const page = Math.max(1, parseInt(p.page, 10) || 1);
+  const requestedPerPage = parseInt(p.per_page, 10) || CONFIG.VOCABULARIES_DEFAULT_PER_PAGE;
+  const perPage = Math.min(CONFIG.VOCABULARIES_MAX_PER_PAGE, Math.max(1, requestedPerPage));
+
+  const vocabularyReadStart = Date.now();
+  const vocabularies = getVocabularyRecords_('vocabularies');
+  const vocabularyReadMs = Date.now() - vocabularyReadStart;
+
+  const synonymsReadStart = Date.now();
+  const synonymRecords = getVocabularyRecords_('vocabularySynonyms');
+  const synonymsReadMs = Date.now() - synonymsReadStart;
+  const synonymsByVocabularyId = indexVocabularySynonyms_(synonymRecords);
+
+  const filteringStart = Date.now();
+  const filteredLanguage = vocabularies.filter(item =>
+    String(item.language || '').toUpperCase() === language
+  );
+  const alphabetCounts = {};
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').forEach(value => { alphabetCounts[value] = 0; });
+  filteredLanguage.forEach(item => {
+    const alphabet = alphabetOf_(item.word);
+    if (alphabetCounts[alphabet] !== undefined) alphabetCounts[alphabet]++;
+  });
+
+  let filtered = filteredLanguage.filter(item => {
+    if (letter && alphabetOf_(item.word) !== letter) return false;
+    if (!search) return true;
+    const synonyms = synonymsByVocabularyId[String(item.vocabulary_id)] || [];
+    const searchable = [
+      String(item.word || '').toLowerCase(),
+      String(item.definition || '').toLowerCase(),
+      ...synonyms.map(synonym => synonym.toLowerCase())
+    ];
+    return searchable.some(value => value.indexOf(search) >= 0);
+  });
+  const filteringMs = Date.now() - filteringStart;
+
+  const sortingStart = Date.now();
+  filtered.sort((a, b) =>
+    String(a.word || '').toLocaleLowerCase().localeCompare(
+      String(b.word || '').toLocaleLowerCase(),
+      'id',
+      { numeric: true, sensitivity: 'base' }
+    )
+  );
+  const sortingMs = Date.now() - sortingStart;
+
+  const paginationStart = Date.now();
+  const totalItems = filtered.length;
+  const totalPages = Math.ceil(totalItems / perPage);
+  const safePage = totalPages === 0 ? 1 : Math.min(page, totalPages);
+  const startIndex = (safePage - 1) * perPage;
+  const items = filtered
+    .slice(startIndex, startIndex + perPage)
+    .map(item => ({
+      vocabulary_id: item.vocabulary_id,
+      language: item.language,
+      word: item.word,
+      part_of_speech: item.part_of_speech,
+      definition: item.definition,
+      synonyms: synonymsByVocabularyId[String(item.vocabulary_id)] || [],
+      example_sentence: item.example_sentence
+    }));
+  const paginationMs = Date.now() - paginationStart;
+  const totalMs = Date.now() - requestStart;
+
+  logVocabularyTiming_('listVocabularies', {
+    read_vocabularies: vocabularyReadMs,
+    read_synonyms: synonymsReadMs,
+    filtering: filteringMs,
+    sorting: sortingMs,
+    pagination: paginationMs,
+    total_execution: totalMs
+  });
+
+  return {
+    items,
+    current_page: safePage,
+    per_page: perPage,
+    total_items: totalItems,
+    total_pages: totalPages,
+    alphabet_counts: alphabetCounts
+  };
+}
+
+function getVocabulary_(vocabularyId) {
+  const requestStart = Date.now();
+  if (!vocabularyId) {
+    logVocabularyTiming_('getVocabulary', {
+      read_vocabularies: 0,
+      read_synonyms: null,
+      total_execution: Date.now() - requestStart
+    });
+    throw new Error('vocabulary_id is required.');
+  }
+
+  const vocabularyReadStart = Date.now();
+  const item = getVocabularyRecords_('vocabularies').find(record =>
+    String(record.vocabulary_id) === String(vocabularyId)
+  );
+  const vocabularyReadMs = Date.now() - vocabularyReadStart;
+  if (!item) {
+    logVocabularyTiming_('getVocabulary', {
+      read_vocabularies: vocabularyReadMs,
+      read_synonyms: null,
+      total_execution: Date.now() - requestStart
+    });
+    throw new Error('Vocabulary not found.');
+  }
+
+  const synonymReadStart = Date.now();
+  const synonymRecords = getVocabularyRecords_('vocabularySynonyms');
+  const synonymsReadMs = Date.now() - synonymReadStart;
+  const result = enrichVocabulary_(item, synonymRecords);
+
+  logVocabularyTiming_('getVocabulary', {
+    read_vocabularies: vocabularyReadMs,
+    read_synonyms: synonymsReadMs,
+    total_execution: Date.now() - requestStart
+  });
+
+  return result;
+}
+
+function deleteVocabularySynonyms_(vocabularyId) {
+  const synonymData = readVocabularySheet_('vocabularySynonyms');
+  const rows = synonymData.rows
+    .filter(item => String(item.record.vocabulary_id) === String(vocabularyId))
+    .map(item => item.rowNumber)
+    .sort((a, b) => b - a)
+    .forEach(rowNumber => synonymData.sheet.deleteRow(rowNumber));
+}
+
+function saveVocabularySynonyms_(vocabularyId, synonyms) {
+  deleteVocabularySynonyms_(vocabularyId);
+  const sheet = getSheet_('vocabularySynonyms');
+  synonyms.forEach((synonym, index) => {
+    appendRecord_(sheet, {
+      synonym_id: newId_(),
+      vocabulary_id: vocabularyId,
+      synonym: synonym,
+      sort_order: index + 1,
+      created_at: now_()
+    });
+  });
+}
+
+function saveVocabulary_(vocabularyId, input, lockHeld) {
+  const lock = lockHeld ? null : LockService.getScriptLock();
+  if (lock) lock.waitLock(10000);
+  try {
+    const data = validateVocabularyInput_(input);
+    const sheet = getSheet_('vocabularies');
+    const now = now_();
+    let savedId = String(vocabularyId || '').trim();
+
+    if (savedId) {
+      const row = findRecordRow_(sheet, 'vocabulary_id', savedId);
+      if (row < 0) throw new Error('Vocabulary not found.');
+      updateRecord_(sheet, row, {
+        language: data.language,
+        word: data.word,
+        part_of_speech: data.part_of_speech,
+        definition: data.definition,
+        example_sentence: data.example_sentence,
+        updated_at: now
+      });
+    } else {
+      savedId = newId_();
+      appendRecord_(sheet, {
+        vocabulary_id: savedId,
+        language: data.language,
+        word: data.word,
+        part_of_speech: data.part_of_speech,
+        definition: data.definition,
+        example_sentence: data.example_sentence,
+        created_at: now,
+        updated_at: now
+      });
+    }
+
+    saveVocabularySynonyms_(savedId, data.synonyms);
+    return getVocabulary_(savedId);
+  } finally {
+    if (lock) lock.releaseLock();
+  }
+}
+
+function deleteVocabularyIfExists_(vocabularyId) {
+  if (!vocabularyId) throw new Error('vocabulary_id is required.');
+  return deleteVocabulary_(vocabularyId, true, true);
+}
+
+function deleteVocabulary_(vocabularyId, lockHeld, missingIsNoop) {
+  const lock = lockHeld ? null : LockService.getScriptLock();
+  if (lock) lock.waitLock(10000);
+  try {
+    const sheet = getSheet_('vocabularies');
+    const row = findRecordRow_(sheet, 'vocabulary_id', vocabularyId);
+    if (row < 0) {
+      if (missingIsNoop) return { deleted: true, vocabulary_id: vocabularyId };
+      throw new Error('Vocabulary not found.');
+    }
+    deleteVocabularySynonyms_(vocabularyId);
+    sheet.deleteRow(row);
+    return { deleted: true, vocabulary_id: vocabularyId };
+  } finally {
+    if (lock) lock.releaseLock();
+  }
+}
+
+/* =====================================================
+   14. INITIAL SETUP CHECK
 ===================================================== */
 
 function setupCheck() {
   const spreadsheet = getSpreadsheet_();
 
   const requiredSheets = Object.values(CONFIG.SHEETS);
-
-  const missing = requiredSheets.filter(
-    name => !spreadsheet.getSheetByName(name)
-  );
-
-  if (missing.length) {
-    throw new Error('Missing sheets: ' + missing.join(', '));
-  }
+  const sheetHeaders = {
+    vocabularies: [
+      'vocabulary_id', 'language', 'word', 'part_of_speech',
+      'definition', 'example_sentence', 'created_at', 'updated_at'
+    ],
+    vocabulary_synonyms: [
+      'synonym_id', 'vocabulary_id', 'synonym', 'sort_order', 'created_at'
+    ]
+  };
+  const missing = [];
+  const headerIssues = [];
 
   requiredSheets.forEach(name => {
-    const sheet = spreadsheet.getSheetByName(name);
-    const headers = getHeaders_(sheet);
+    let sheet = spreadsheet.getSheetByName(name);
+    if (!sheet) {
+      missing.push(name);
+      if (sheetHeaders[name]) {
+        sheet = spreadsheet.insertSheet(name);
+        sheet.getRange(1, 1).setValue(name === 'vocabularies'
+          ? 'UTBK Study Journal - Personal Vocabularies'
+          : 'UTBK Study Journal - Vocabulary Synonyms');
+        sheet.getRange(2, 1).setValue('Personal vocabulary database');
+        sheet.getRange(4, 1, 1, sheetHeaders[name].length).setValues([sheetHeaders[name]]);
+        SpreadsheetApp.flush();
+      }
+      return;
+    }
 
-    if (!headers.length || headers.every(h => !h)) {
-      throw new Error('Missing headers in sheet: ' + name);
+    const expected = sheetHeaders[name];
+    if (!expected) return;
+    const actual = sheet.getRange(CONFIG.HEADER_ROW, 1, 1, sheet.getLastColumn())
+      .getValues()[0]
+      .map(value => String(value).trim());
+    if (actual.join('|') !== expected.join('|')) {
+      headerIssues.push({
+        sheet: name,
+        expected: expected,
+        actual: actual
+      });
     }
   });
 
@@ -1502,6 +1903,11 @@ function setupCheck() {
     spreadsheet: spreadsheet.getName(),
     sheets_checked: requiredSheets.length,
     sheets: requiredSheets,
-    message: 'Database structure looks good.'
+    missing_sheets_created: missing.filter(name => sheetHeaders[name]),
+    missing_sheets_not_created: missing.filter(name => !sheetHeaders[name]),
+    header_issues: headerIssues,
+    message: missing.length || headerIssues.length
+      ? 'Setup check found database issues. Existing sheets and data were not modified.'
+      : 'Database structure looks good.'
   };
 }

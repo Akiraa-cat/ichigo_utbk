@@ -57,7 +57,7 @@ async function runConfirm() {
   confirmPending.value = true
   try {
     const completed = await confirmDialog.value.onConfirm()
-    if (completed !== false) closeConfirm()
+    if (completed !== false) closeConfirm(true)
   } catch (error) {
     pushToast({
       type: 'error',
@@ -70,7 +70,7 @@ async function runConfirm() {
 }
 
 function dismissConfirm() {
-  if (!confirmPending.value) closeConfirm()
+  if (!confirmPending.value) closeConfirm(false)
 }
 
 function closeApplicationModal() {
@@ -119,7 +119,7 @@ function closeApplicationModal() {
 
   <div
     v-if="confirmDialog"
-    class="fixed inset-0 z-50 bg-ink/60 backdrop-blur-sm flex items-center justify-center p-4"
+    class="fixed inset-0 z-[70] bg-ink/60 backdrop-blur-sm flex items-center justify-center p-4"
     @click="dismissConfirm"
   >
     <div class="relative w-full max-w-sm bg-surface rounded-xl p-5 border-2 border-ink manga-shadow-lg" @click.stop>

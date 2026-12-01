@@ -220,7 +220,8 @@ const todaySchedule = computed(() => schedules.value[todayIso.value]?.activities
           </button>
         </div>
 
-        <NuxtLink to="/memori" class="group flex items-center justify-between gap-3 rounded-xl border-2 border-ink border-l-[5px] border-l-primary bg-surface p-3 manga-shadow-sm transition-colors hover:bg-manga-red-soft/30">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <NuxtLink to="/memori" class="group flex items-center justify-between gap-3 rounded-xl border-2 border-ink border-l-[5px] border-l-primary bg-surface p-3 manga-shadow-sm transition-colors hover:bg-manga-red-soft/30">
           <div class="flex min-w-0 items-center gap-3">
             <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-ink/20 bg-manga-red-soft text-primary">
               <BookOpen class="h-[18px] w-[18px]" />
@@ -231,7 +232,20 @@ const todaySchedule = computed(() => schedules.value[todayIso.value]?.activities
             </div>
           </div>
           <ArrowRight class="h-4 w-4 shrink-0 text-primary transition-transform group-hover:translate-x-0.5" />
-        </NuxtLink>
+          </NuxtLink>
+          <NuxtLink to="/vocabularies" class="group flex items-center justify-between gap-3 rounded-xl border-2 border-ink border-l-[5px] border-l-primary bg-surface p-3 manga-shadow-sm transition-colors hover:bg-manga-red-soft/30">
+            <div class="flex min-w-0 items-center gap-3">
+              <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-ink/20 bg-manga-red-soft text-primary">
+                <BookOpen class="h-[18px] w-[18px]" />
+              </div>
+              <div class="min-w-0">
+                <span class="block font-condensed text-base font-bold uppercase leading-tight text-ink">Vocabulary</span>
+                <span class="block text-[11px] leading-snug text-ink-muted">Kumpulan kosakata pilihanmu.</span>
+              </div>
+            </div>
+            <ArrowRight class="h-4 w-4 shrink-0 text-primary transition-transform group-hover:translate-x-0.5" />
+          </NuxtLink>
+        </div>
       </div>
 
       <!-- RIGHT COLUMN -->

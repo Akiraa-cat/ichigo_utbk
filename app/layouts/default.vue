@@ -4,14 +4,15 @@ import { useRoute } from '#imports'
 const { dataError, isLoadingSkeleton, isRefreshing, refreshError, loadData } = useApp()
 const currentRoute = useRoute()
 const splashVisible = useState('ichigo-startup-splash', () => true)
+const isVocabularyRoute = computed(() => currentRoute.path.startsWith('/vocabularies'))
 </script>
 
 <template>
   <div class="min-h-screen bg-paper text-ink flex flex-col">
-    <HeaderBar v-if="!currentRoute.path.startsWith('/memori')" />
+    <HeaderBar v-if="!currentRoute.path.startsWith('/memori') && !isVocabularyRoute" />
     <main
       class="flex-1 w-full max-w-6xl mx-auto px-4 md:px-6 pb-24 md:pb-12"
-      :class="currentRoute.path.startsWith('/memori') ? 'pt-5' : 'pt-20'"
+      :class="currentRoute.path.startsWith('/memori') || isVocabularyRoute ? 'pt-5' : 'pt-20'"
     >
       <div v-show="isLoadingSkeleton">
         <SkeletonCard />

@@ -137,6 +137,8 @@ export function useApp() {
   const editingApplication = useState('ichigo-edit-application', () => null)
   const route = computed(() => {
     if (currentRoute.path === '/settings') return { type: 'settings' }
+    if (currentRoute.path === '/vocabularies/tulis') return { type: 'vocabulary_form' }
+    if (currentRoute.path.startsWith('/vocabularies')) return { type: 'vocabulary' }
     if (currentRoute.path === '/memori') return { type: 'tab', tab: 'beranda' }
     if (currentRoute.path === '/memori/tulis') return { type: 'note_form' }
     if (currentRoute.path.startsWith('/memori/')) return { type: 'note_detail' }
@@ -555,11 +557,13 @@ export function useApp() {
     completeRequestId,
     dismissToast,
     confirmDialog,
-    askConfirm: (dialog) => {
-      confirmDialog.value = dialog
-    },
-    closeConfirm: () => {
+    askConfirm: (dialog) => new Promise((resolve) => {
+      confirmDialog.value = { ...dialog, resolve }
+    }),
+    closeConfirm: (result = false) => {
+      const dialog = confirmDialog.value
       confirmDialog.value = null
+      dialog?.resolve?.(result)
     },
     isAddPlatformOpen,
     setAddPlatformOpen: (open) => {

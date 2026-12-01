@@ -1,0 +1,130 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { ArrowLeft } from '@lucide/vue'
+import { onBeforeRouteLeave } from 'vue-router'
+import VocabularyForm from '~/components/vocabulary/VocabularyForm.vue'
+import { useApp } from '~/composables/useApp'
+
+const route = useRoute()
+const router = useRouter()
+const { pushToast } = useApp()
+const vocabularyRevision = useState('personal-vocabulary-revision', () => 0)
+const vocabularyId = computed(() => typeof route.query.vocabulary_id === 'string' ? route.query.vocabulary_id : '')
+const isEditing = computed(() => Boolean(vocabularyId.value))
+const form = ref(null)
+const initialValue = ref(null)
+const loading = ref(Boolean(vocabularyId.value))
+const saving = ref(false)
+const saveError = ref('')
+const unsavedDialog = ref(false)
+let pendingNavigation = null
+let bypassDirtyGuard = false
+
+onMounted(async () => {
+  if (!isEditing.value) {
+    initialValue.value = { language: 'EN', word: '', part_of_speech: 'NOUN', definition: '', synonyms: [], example_sentence: '' }
+    return
+  }
+  try {
+    const item = await $fetch(`/api/vocabularies/${encodeURIComponent(vocabularyId.value)}`)
+    initialValue.value = item
+  } catch (error) {
+    saveError.value = error?.data?.statusMessage || error?.statusMessage || 'Kosakata gagal dimuat.'
+  } finally {
+    loading.value = false
+  }
+})
+
+onBeforeRouteLeave((to, from, next) => {
+  if (bypassDirtyGuard) {
+    bypassDirtyGuard = false
+    return next()
+  }
+  if (!form.value?.dirty || saving.value) return next()
+  pendingNavigation = () => next()
+  // block the navigation until the user chooses
+  next(false)
+  unsavedDialog.value = true
+})
+
+function beforeUnload(event) {
+  if (!saving.value && form.value?.dirty) {
+    event.preventDefault()
+    event.returnValue = ''
+  }
+}
+onMounted(() => window.addEventListener('beforeunload', beforeUnload))
+onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
+
+function continueEditing() {
+  unsavedDialog.value = false
+  pendingNavigation = null
+}
+function discardChanges() {
+  unsavedDialog.value = false
+  const navigation = pendingNavigation
+  pendingNavigation = null
+  if (navigation) {
+    bypassDirtyGuard = true
+    navigation()
+  } else {
+    bypassDirtyGuard = true
+    router.back()
+  }
+}
+async function requestExit() {
+  if (!form.value?.dirty || saving.value) {
+    router.back()
+    return
+  }
+  unsavedDialog.value = true
+}
+async function save(payload) {
+  if (saving.value) return
+  saving.value = true
+  saveError.value = ''
+  try {
+    if (isEditing.value) {
+      await $fetch(`/api/vocabularies/${encodeURIComponent(vocabularyId.value)}`, { method: 'PUT', body: { ...payload, request_id: crypto.randomUUID?.() || undefined } })
+    } else {
+      await $fetch('/api/vocabularies', { method: 'POST', body: { ...payload, request_id: crypto.randomUUID?.() || undefined } })
+    }
+    vocabularyRevision.value++
+    form.value.resetDirty()
+    bypassDirtyGuard = true
+    pushToast({ type: 'success', title: 'Kosakata Tersimpan', subtitle: 'Kosakata berhasil disimpan.' })
+    await navigateTo('/vocabularies')
+  } catch (error) {
+    saveError.value = error?.data?.statusMessage || error?.statusMessage || error?.message || 'Kosakata gagal disimpan. Isi formulir tetap tersimpan.'
+  } finally {
+    saving.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="mx-auto w-full max-w-2xl">
+    <div class="mb-4 flex items-center justify-between gap-2">
+      <button type="button" class="inline-flex items-center gap-1.5 rounded-lg border-2 border-ink bg-surface px-3 py-2 text-xs font-bold uppercase manga-shadow-sm" @click="requestExit"><ArrowLeft class="h-4 w-4" />Kembali</button>
+      <span class="rounded border border-manga-red/40 bg-manga-red-soft px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-manga-red-dark">{{ isEditing ? 'Ubah Kosakata' : 'Draf Baru' }}</span>
+    </div>
+    <header class="mb-4">
+      <span class="mb-1 block text-[9px] font-bold uppercase tracking-[0.14em] text-primary">{{ isEditing ? 'Perbarui Kamus' : 'Kosakata Baru' }}</span>
+      <h1 class="font-condensed text-[30px] font-extrabold uppercase leading-none tracking-tight text-ink">{{ isEditing ? 'Ubah Kosakata' : 'Tambah Kosakata' }}</h1>
+      <p class="mt-1 text-sm text-ink-muted">Catat kata atau frasa yang ingin kamu ingat.</p>
+    </header>
+    <section v-if="loading" class="rounded-xl border-2 border-ink bg-surface p-5 text-sm text-ink-muted manga-shadow">Membuka kosakata...</section>
+    <section v-else-if="saveError && isEditing && !initialValue" class="rounded-xl border-2 border-ink bg-surface p-5 manga-shadow"><p class="font-bold text-manga-red-dark">Kosakata tidak dapat dibuka.</p><p class="mt-1 text-sm text-ink-muted">{{ saveError }}</p></section>
+    <VocabularyForm v-else-if="initialValue" ref="form" :initial-value="initialValue" :saving="saving" :save-error="saveError" @save="save" @cancel="requestExit" />
+    <div v-if="unsavedDialog" class="fixed inset-0 z-[60] flex items-center justify-center bg-ink/60 p-4" role="dialog" aria-modal="true" @click="continueEditing">
+      <div class="w-full max-w-sm rounded-xl border-2 border-ink bg-surface p-5 manga-shadow-lg" @click.stop>
+        <h2 class="font-bebas text-xl uppercase text-primary">Buang perubahan?</h2>
+        <p class="mt-2 text-sm text-ink">Apakah kamu yakin ingin membuang perubahan yang belum disimpan?</p>
+        <div class="mt-5 flex justify-end gap-2">
+          <button type="button" class="rounded-lg border border-ink bg-surface px-3 py-2 text-xs font-bold" @click="continueEditing">Lanjutkan Mengedit</button>
+          <button type="button" class="rounded-lg border border-ink bg-primary px-3 py-2 text-xs font-bold text-on-primary" @click="discardChanges">Buang Perubahan</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
