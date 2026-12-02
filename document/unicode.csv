@@ -1,0 +1,5 @@
+language,word,part_of_speech,definition,synonyms,example_sentence
+EN,Café,NOUN,"A small restaurant serving drinks and light meals.","Coffeehouse;Bistro","We met at a café."
+EN,Café,NOUN,"The same word represented using a different Unicode normalization.","Coffeehouse;Bistro","This row tests Unicode normalization."
+EN,Résumé,NOUN,"A document describing someone's qualifications.","CV;Profile","She updated her résumé."
+EN,Resumé,NOUN,"The same word represented using a different Unicode normalization.","CV;Profile","This row tests Unicode normalization."

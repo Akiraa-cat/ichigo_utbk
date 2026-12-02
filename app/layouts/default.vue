@@ -1,7 +1,7 @@
 <script setup>
 import { useRoute } from '#imports'
 
-const { dataError, isLoadingSkeleton, isRefreshing, refreshError, loadData } = useApp()
+const { dataError, canRetryDataError, isLoadingSkeleton, isRefreshing, refreshError, loadData } = useApp()
 const currentRoute = useRoute()
 const splashVisible = useState('ichigo-startup-splash', () => true)
 const isVocabularyRoute = computed(() => currentRoute.path.startsWith('/vocabularies'))
@@ -25,6 +25,7 @@ const isVocabularyRoute = computed(() => currentRoute.path.startsWith('/vocabula
         <h1 class="font-bebas text-2xl uppercase text-ink">Data Gagal Dimuat</h1>
         <p class="text-sm text-ink-muted">{{ dataError }}</p>
         <button
+          v-if="canRetryDataError"
           type="button"
           class="px-4 py-2 bg-primary text-on-primary rounded-lg border-2 border-ink manga-shadow-sm font-bold"
           @click="loadData"
@@ -43,7 +44,7 @@ const isVocabularyRoute = computed(() => currentRoute.path.startsWith('/vocabula
             <span v-if="isRefreshing" class="h-3.5 w-3.5 animate-spin motion-reduce:animate-none rounded-full border-2 border-primary/25 border-t-primary" aria-hidden="true" />
             {{ isRefreshing ? 'Memperbarui data...' : `Pembaruan gagal: ${refreshError}` }}
           </span>
-          <button v-if="refreshError" type="button" class="shrink-0 font-bold text-primary underline" @click="loadData">
+          <button v-if="refreshError && canRetryDataError" type="button" class="shrink-0 font-bold text-primary underline" @click="loadData">
             Coba lagi
           </button>
         </div>

@@ -1,0 +1,6 @@
+language,word,part_of_speech,definition,synonyms,example_sentence
+EN,Incomplete,ADJ,"Missing closing quote,Missing;Example
+EN,,NOUN,"A definition with an empty word.","Idea;Concept","This row has an empty word."
+EN,MissingDefinition,NOUN,,"Concept;Notion","This row has no definition."
+EN,MissingPOS,,"A vocabulary with missing part of speech.","Term;Expression","This row has no part of speech."
+EN,ValidAfterInvalid,ADJ,"A valid row after invalid rows.","Correct;Sound","The importer should continue processing."

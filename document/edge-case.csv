@@ -1,0 +1,6 @@
+language,word,part_of_speech,definition,synonyms,example_sentence
+EN,"  Meticulous  ",ADJ,"Showing great attention to detail.","Careful;Thorough","She is meticulous in her work."
+EN,WhitespaceTest,ADJ,"A word with surrounding whitespace."," ","This vocabulary has whitespace-only synonyms."
+EN,WordWithoutSynonyms,NOUN,"A word that intentionally has no synonyms.",,"The vocabulary should still be imported."
+EN,AnotherWithoutSynonyms,VERB,"To exist or remain in a particular state.",,"The system should accept an empty synonyms field."
+EN,ValidEdgeCase,ADJ,"A valid vocabulary after edge cases.","Accurate;Correct","This row should still be imported."

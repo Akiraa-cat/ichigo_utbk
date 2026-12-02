@@ -19,12 +19,13 @@ must provide the variable to the server process.
 ## Data flow
 
 - `GET /api/app-data` reads settings, applications, tryouts, study sessions,
-  activity types, and schedule entries using their existing `Code.gs` actions.
+  activity types, and schedule entries using one aggregated `getAppData`
+  `Code.gs` action. The existing individual read actions remain available.
 - `POST /api/apps-script` proxies only the existing write actions from
   `Code.gs`.
 - `server/utils/apps-script.js` centralizes Apps Script requests and validates
-  the `{ success, data }` response contract. Requests time out after 20 seconds
-  so a stalled Apps Script call produces an actionable error.
+  the `{ success, data }` response contract. Requests time out after 25 seconds;
+  the app-data client deadline is 35 seconds to leave time for server handling.
 - `GET /api/notes` applies search, category/subtest filters, sorting, and
   numbered pagination in Apps Script; note detail and mutations use the same
   server-only Apps Script proxy.
@@ -39,6 +40,101 @@ must provide the variable to the server process.
 - `app/composables/useApp.js` maps database fields and relations for the UI.
 - `app/plugins/state.client.js` loads database data; browser storage is not a
   source of application data.
+- Initial application-data loads are deduplicated per Nuxt app while a request
+  is in flight. They do not retry automatically; the existing retry control
+  remains user-triggered.
+- `[APP-DATA]`, `[APPS-SCRIPT]`, `[GAS-ACTION]`, `[GOOGLE-SHEETS]`, and
+  `[GAS-SERIALIZATION]` logs report durations, response sizes, row counts, and
+  action names only; they do not log application records or settings values.
+  `getAppData` reads each required sheet once in a single `getValues()` range.
+
+After updating `Code.gs`, deploy a new version of the Apps Script Web App so
+the aggregated `getAppData` action and diagnostics are available.
+
+## Bulk vocabulary CSV import
+
+The add-vocabulary page supports the existing manual form and a CSV preview
+before import. Download `public/templates/vocabulary-template.csv` for the
+expected headers: `language`, `word`, `part_of_speech`, `definition`,
+`synonyms`, and `example_sentence`. Synonyms in a cell are separated with
+semicolons; values may be quoted using standard CSV quoting.
+
+The application accepts UTF-8 CSV files up to 2 MB and 500 non-empty data
+rows. It sends valid rows in sequential batches of 25 through
+`POST /api/vocabularies/bulk-import`; the browser never receives the Apps Script
+URL. Apps Script validates each row again, skips existing words by
+case-insensitive NFC-normalized `(language, word)`, and reads each vocabulary
+sheet once per batch before writing vocabulary and synonym rows in bulk with
+`setValues()`. `LockService`, the existing `_request_ledger`, and the hidden
+`_vocabulary_import_batches` recovery sheet make retries safe and preserve
+confirmed per-batch results.
+
+If a batch request loses its connection, the frontend checks
+`GET /api/vocabularies/bulk-import-status` before resending that same batch with
+its original request ID. Import diagnostics log stage durations and row counts,
+not vocabulary content.
+
+After changing `Code.gs`, deploy a new version of the Apps Script Web App so
+the `bulkImportVocabularyBatch`, `getVocabularyImportBatchStatus` actions, and
+recovery sheet logic are available.
+The existing vocabulary sheet layouts and manual save action remain unchanged.
+
+### Isolated CSV fixture results
+
+| Fixture | Rows | Imported | Duplicate failures | Scenario duration | Batch durations |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `tes1.csv` | 1 | 1 | 0 | 8.945 ms | 2.886 ms |
+| `tes25.csv` | 25 | 25 | 0 | 24.857 ms | 1.853 ms |
+| `tes50.csv` | 50 | 50 | 0 | 36.189 ms | 1.293 ms, 1.347 ms |
+| `dup.csv` | 6 | 2 | 4 | 17.701 ms | 0.586 ms for the 4 submitted rows |
+
+For `dup.csv`, the correct result is 2 imported and 4 duplicate failures:
+`Abundant` and `Acquire` already exist, while the repeated `acquire` and
+`UniqueTest` rows are duplicates within that CSV. The previously stated 3/3
+expectation was incorrect.
+
+These are in-memory staging results, not Google Apps Script production timing
+or production-write tests.
+
+### Additional CSV edge-case results
+
+The additional-only run used four supplied fixtures in the isolated
+`MemorySpreadsheet` harness. The requested `edge-cases.csv` was present as
+`edge-case.csv` (singular); that exact existing file was used.
+
+| Fixture | Physical data rows | Imported | Duplicate | Validation errors | Parsing errors | Processing errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `invalid.csv` | 5 | 0 | 0 | 0 | 1 | 0 |
+| `edge-case.csv` | 5 | 5 | 0 | 0 | 0 | 0 |
+| `unicode.csv` | 4 | 3 | 1 | 0 | 0 | 0 |
+| `language.csv` | 4 | 4 | 0 | 0 | 0 | 0 |
+| **Total** | **18** | **12** | **1** | **0** | **1** | **0** |
+
+Per-row results (CSV line numbers include the header):
+
+- `invalid.csv`: line 2 caused whole-file parsing failure; parser reported
+  `Format CSV rusak di baris 3: karakter ditemukan setelah tanda kutip penutup.`
+  Lines 3–6 were not evaluated, so their missing-field validation was not
+  reached. No row was imported. The fixture has no explicit blank line.
+- `edge-case.csv`: line 2 `Meticulous` imported as trimmed `Meticulous` (2
+  synonyms); line 3 `WhitespaceTest` imported with 0 synonyms; lines 4–5
+  `WordWithoutSynonyms` and `AnotherWithoutSynonyms` imported with 0 synonyms;
+  line 6 `ValidEdgeCase` imported with 2 synonyms. All records and details were
+  read back from staging; empty synonyms produced no synonym rows.
+- `unicode.csv`: line 2 `Café` imported; line 3 `Café` rejected as an NFC
+  duplicate in both frontend and backend checks; line 4 `Résumé` imported;
+  line 5 `Resumé` imported as a distinct word. The fixture's latter pair is
+  not NFC-equivalent: `Résumé` accents both `e` characters, while `Resumé`
+  accents only the final `e`.
+- `language.csv`: lines 2–5 (`EN Gift`, `ID Gift`, `EN Light`, `ID Light`) all
+  imported and read back as separate entries.
+
+The batch durations were 7.164 ms (`edge-case.csv`), 1.118 ms (`unicode.csv`),
+and 1.309 ms (`language.csv`) in local in-memory staging. They are not Apps
+Script production benchmarks. Empty-required-field validation and blank-line
+handling remain unverified because the malformed `invalid.csv` is rejected
+before row validation and none of these fixtures contains an explicit blank
+line.
 
 ## Application structure
 

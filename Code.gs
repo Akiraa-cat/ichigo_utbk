@@ -61,6 +61,22 @@ const IDEMPOTENCY_HEADERS = [
   'created_at',
   'updated_at'
 ];
+const VOCABULARY_IMPORT_CONFIG = {
+  MAX_ROWS: 500,
+  MAX_FILE_SIZE_MB: 2,
+  BATCH_SIZE: 25,
+  BATCH_SHEET: '_vocabulary_import_batches'
+};
+const VOCABULARY_IMPORT_HEADERS = [
+  'import_id',
+  'batch_number',
+  'payload_hash',
+  'status',
+  'state_json',
+  'created_at',
+  'updated_at'
+];
+let requestSpreadsheetCache_ = null;
 
 
 /* =====================================================
@@ -76,6 +92,9 @@ function doPost(e) {
 }
 
 function handleRequest_(e, method) {
+  const requestStartedAt = Date.now();
+  let action = '';
+  requestSpreadsheetCache_ = null;
   try {
     let payload = {};
 
@@ -86,13 +105,18 @@ function handleRequest_(e, method) {
       payload = JSON.parse(raw || '{}');
     }
 
-    const action = String(payload.action || '').trim();
+    action = String(payload.action || '').trim();
 
     if (!action) {
       throw new Error('Action is required.');
     }
 
     const result = routeAction_(action, payload);
+    logPerformance_('[GAS-ACTION]', {
+      action: action,
+      success: true,
+      duration_ms: Date.now() - requestStartedAt
+    });
 
     return jsonResponse_({
       success: true,
@@ -101,6 +125,11 @@ function handleRequest_(e, method) {
     });
 
   } catch (error) {
+    logPerformance_('[GAS-ACTION]', {
+      action: action || 'unknown',
+      success: false,
+      duration_ms: Date.now() - requestStartedAt
+    });
     return jsonResponse_({
       success: false,
       error: error.message || String(error),
@@ -110,9 +139,21 @@ function handleRequest_(e, method) {
 }
 
 function jsonResponse_(data) {
+  const serializationStartedAt = Date.now();
+  const json = JSON.stringify(data);
+  logPerformance_('[GAS-SERIALIZATION]', {
+    duration_ms: Date.now() - serializationStartedAt,
+    response_bytes: Utilities.newBlob(json).getBytes().length
+  });
   return ContentService
-    .createTextOutput(JSON.stringify(data))
+    .createTextOutput(json)
     .setMimeType(ContentService.MimeType.JSON);
+}
+
+function logPerformance_(label, details) {
+  if (typeof console !== 'undefined' && console.log) {
+    console.log(label + ' ' + JSON.stringify(details));
+  }
 }
 
 
@@ -132,6 +173,9 @@ function routeAction_(action, p) {
 
     case 'getSettings':
       return getSettings_();
+
+    case 'getAppData':
+      return getAppData_();
 
     case 'saveSettings':
       return withWriteIdempotency_(
@@ -248,6 +292,22 @@ function routeAction_(action, p) {
         () => saveVocabulary_(p.vocabulary_id, p.data || {}, true)
       );
 
+    case 'bulkImportVocabularyBatch':
+      return withWriteIdempotency_(
+        'bulkImportVocabularyBatch',
+        p.request_id,
+        {
+          import_id: p.import_id,
+          batch_number: p.batch_number,
+          total_rows: p.total_rows,
+          items: p.items || []
+        },
+        () => bulkImportVocabularyBatch_(p)
+      );
+
+    case 'getVocabularyImportBatchStatus':
+      return getVocabularyImportBatchStatus_(p);
+
     case 'deleteVocabulary':
       return withWriteIdempotency_(
         'deleteVocabulary',
@@ -267,12 +327,14 @@ function routeAction_(action, p) {
 ===================================================== */
 
 function getSpreadsheet_() {
+  if (requestSpreadsheetCache_) return requestSpreadsheetCache_;
   const id = PropertiesService
     .getScriptProperties()
     .getProperty('SPREADSHEET_ID');
 
   if (id) {
-    return SpreadsheetApp.openById(id);
+    requestSpreadsheetCache_ = SpreadsheetApp.openById(id);
+    return requestSpreadsheetCache_;
   }
 
   const active = SpreadsheetApp.getActiveSpreadsheet();
@@ -283,7 +345,8 @@ function getSpreadsheet_() {
     );
   }
 
-  return active;
+  requestSpreadsheetCache_ = active;
+  return requestSpreadsheetCache_;
 }
 
 function getSheet_(key) {
@@ -317,27 +380,33 @@ function getHeaders_(sheet) {
 
 function getRecords_(key) {
   const sheet = getSheet_(key);
-  const headers = getHeaders_(sheet);
-  const lastRow = sheet.getLastRow();
-
-  if (lastRow < CONFIG.DATA_START_ROW) {
-    return [];
+  const lastColumn = sheet.getLastColumn();
+  if (lastColumn < 1) {
+    throw new Error('No headers found in ' + sheet.getName());
   }
+  const lastRow = sheet.getLastRow();
+  const endRow = Math.max(lastRow, CONFIG.HEADER_ROW);
+  const readStartedAt = Date.now();
+  const values = sheet.getRange(
+    CONFIG.HEADER_ROW,
+    1,
+    endRow - CONFIG.HEADER_ROW + 1,
+    lastColumn
+  ).getValues();
+  const headers = values[0].map(value => String(value).trim());
+  const dataRows = values.slice(1);
 
-  const rowCount = lastRow - CONFIG.DATA_START_ROW + 1;
-
-  const values = sheet
-    .getRange(
-      CONFIG.DATA_START_ROW,
-      1,
-      rowCount,
-      headers.length
-    )
-    .getValues();
-
-  return values
+  const records = dataRows
     .filter(row => row.some(value => value !== '' && value !== null))
     .map(row => rowToObject_(headers, row));
+  logPerformance_('[GOOGLE-SHEETS]', {
+    sheet: sheet.getName(),
+    duration_ms: Date.now() - readStartedAt,
+    rows_read: dataRows.length,
+    records: records.length,
+    get_values_calls: 1
+  });
+  return records;
 }
 
 function rowToObject_(headers, row) {
@@ -573,7 +642,8 @@ function getIdempotencyEntityId_(action, result) {
     deleteSession: 'id',
     deleteScheduleEntry: 'id',
     deleteNote: 'note_id',
-    deleteVocabulary: 'vocabulary_id'
+    deleteVocabulary: 'vocabulary_id',
+    bulkImportVocabularyBatch: 'batch_key'
   };
   const field = fields[action];
   return field && result ? String(result[field] || '') : '';
@@ -591,6 +661,7 @@ function getIdempotentResult_(action, entityId) {
 
   if (action === 'saveNote') return getNote_(entityId);
   if (action === 'saveVocabulary') return getVocabulary_(entityId);
+  if (action === 'bulkImportVocabularyBatch') return getVocabularyImportBatchResult_(entityId);
   if (action === 'saveSession') {
     const session = listSessions_({}).find(item => item.session_id === entityId);
     if (session) return session;
@@ -854,6 +925,29 @@ function getSettings_() {
   return settings;
 }
 
+function getAppData_() {
+  const startedAt = Date.now();
+  const data = {
+    settings: getSettings_(),
+    applications: listRecords_('applications'),
+    tryouts: listRecords_('tryouts'),
+    sessions: listSessions_({}),
+    activityTypes: listRecords_('activityTypes'),
+    schedules: listSchedule_({})
+  };
+  logPerformance_('[APP-DATA]', {
+    duration_ms: Date.now() - startedAt,
+    counts: {
+      applications: data.applications.length,
+      tryouts: data.tryouts.length,
+      sessions: data.sessions.length,
+      activity_types: data.activityTypes.length,
+      schedules: data.schedules.length
+    }
+  });
+  return data;
+}
+
 function saveSettings_(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('Settings object is required.');
@@ -902,14 +996,15 @@ function saveSettings_(input) {
 function listSessions_(p) {
   const sessions = getRecords_('sessions');
   const relations = getRecords_('sessionSubtests');
+  const groupingStartedAt = Date.now();
+  const subtestsBySession = Object.create(null);
+  relations.forEach(item => {
+    const sessionId = String(item.session_id || '');
+    if (!subtestsBySession[sessionId]) subtestsBySession[sessionId] = [];
+    subtestsBySession[sessionId].push(item.subtest_code);
+  });
 
-  return sessions.map(session => {
-    session.subtests = relations
-      .filter(item => item.session_id === session.session_id)
-      .map(item => item.subtest_code);
-
-    return session;
-  }).filter(session => {
+  const result = sessions.filter(session => {
     if (p.start_date && session.study_date < p.start_date) {
       return false;
     }
@@ -919,7 +1014,17 @@ function listSessions_(p) {
     }
 
     return true;
+  }).map(session => {
+    session.subtests = subtestsBySession[String(session.session_id)] || [];
+    return session;
   });
+  logPerformance_('[PROCESSING]', {
+    operation: 'session_subtest_grouping',
+    duration_ms: Date.now() - groupingStartedAt,
+    sessions: sessions.length,
+    relations: relations.length
+  });
+  return result;
 }
 
 function saveSession_(input, requestId, lockHeld) {
@@ -1542,6 +1647,7 @@ function validateVocabularyInput_(input) {
 }
 
 function readVocabularySheet_(key) {
+  const readStartedAt = Date.now();
   const sheet = getSheet_(key);
   const lastColumn = sheet.getLastColumn();
   if (lastColumn < 1) {
@@ -1567,6 +1673,13 @@ function readVocabularySheet_(key) {
     return records;
   }, []);
 
+  logPerformance_('[GOOGLE-SHEETS]', {
+    sheet: sheet.getName(),
+    duration_ms: Date.now() - readStartedAt,
+    rows_read: values.length - 1,
+    records: rows.length,
+    get_values_calls: 1
+  });
   return { sheet, headers, rows };
 }
 
@@ -1648,7 +1761,9 @@ function listVocabularies_(p) {
   const synonymsReadStart = Date.now();
   const synonymRecords = getVocabularyRecords_('vocabularySynonyms');
   const synonymsReadMs = Date.now() - synonymsReadStart;
+  const groupingStart = Date.now();
   const synonymsByVocabularyId = indexVocabularySynonyms_(synonymRecords);
+  const groupingMs = Date.now() - groupingStart;
 
   const filteringStart = Date.now();
   const filteredLanguage = vocabularies.filter(item =>
@@ -1706,6 +1821,7 @@ function listVocabularies_(p) {
   logVocabularyTiming_('listVocabularies', {
     read_vocabularies: vocabularyReadMs,
     read_synonyms: synonymsReadMs,
+    grouping: groupingMs,
     filtering: filteringMs,
     sorting: sortingMs,
     pagination: paginationMs,
@@ -1823,6 +1939,448 @@ function saveVocabulary_(vocabularyId, input, lockHeld) {
   } finally {
     if (lock) lock.releaseLock();
   }
+}
+
+function vocabularyImportKey_(language, word) {
+  return String(language || '').trim().toUpperCase() + '\u0000' +
+    String(word || '').trim().normalize('NFC').toLowerCase();
+}
+
+function getVocabularyImportBatchSheet_() {
+  const spreadsheet = getSpreadsheet_();
+  let sheet = spreadsheet.getSheetByName(VOCABULARY_IMPORT_CONFIG.BATCH_SHEET);
+
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(VOCABULARY_IMPORT_CONFIG.BATCH_SHEET);
+    sheet.getRange(CONFIG.HEADER_ROW, 1, 1, VOCABULARY_IMPORT_HEADERS.length)
+      .setValues([VOCABULARY_IMPORT_HEADERS]);
+  } else {
+    const headers = sheet.getRange(
+      CONFIG.HEADER_ROW,
+      1,
+      1,
+      Math.max(sheet.getLastColumn(), VOCABULARY_IMPORT_HEADERS.length)
+    ).getValues()[0].map(value => String(value).trim());
+    if (headers.slice(0, VOCABULARY_IMPORT_HEADERS.length).every(value => !value)) {
+      sheet.getRange(CONFIG.HEADER_ROW, 1, 1, VOCABULARY_IMPORT_HEADERS.length)
+        .setValues([VOCABULARY_IMPORT_HEADERS]);
+    } else if (VOCABULARY_IMPORT_HEADERS.some((header, index) => headers[index] !== header)) {
+      throw new Error('Vocabulary import batch ledger headers are invalid.');
+    }
+  }
+
+  const visibleSheets = spreadsheet.getSheets().filter(item => !item.isSheetHidden());
+  if (!sheet.isSheetHidden() && visibleSheets.length > 1) sheet.hideSheet();
+  return sheet;
+}
+
+function findVocabularyImportBatchRow_(sheet, importId, batchNumber) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < CONFIG.DATA_START_ROW) return -1;
+  const keys = sheet.getRange(
+    CONFIG.DATA_START_ROW,
+    1,
+    lastRow - CONFIG.DATA_START_ROW + 1,
+    2
+  ).getValues();
+  const index = keys.findIndex(row =>
+    String(row[0]) === importId && Number(row[1]) === batchNumber
+  );
+  return index < 0 ? -1 : index + CONFIG.DATA_START_ROW;
+}
+
+function readVocabularyImportBatchState_(sheet, rowNumber) {
+  if (rowNumber < 0) return null;
+  const values = sheet.getRange(rowNumber, 1, 1, VOCABULARY_IMPORT_HEADERS.length).getValues()[0];
+  let state;
+  try {
+    state = JSON.parse(String(values[4] || '{}'));
+  } catch (error) {
+    throw new Error('Vocabulary import batch recovery data is invalid.');
+  }
+  return {
+    importId: String(values[0]),
+    batchNumber: Number(values[1]),
+    payloadHash: String(values[2]),
+    status: String(values[3]),
+    state: state
+  };
+}
+
+function writeVocabularyImportBatchState_(sheet, rowNumber, importId, batchNumber, payloadHash, status, state, createdAt) {
+  const now = now_();
+  const values = [[
+    importId,
+    batchNumber,
+    payloadHash,
+    status,
+    JSON.stringify(state),
+    createdAt || now,
+    now
+  ]];
+  if (rowNumber < 0) {
+    rowNumber = Math.max(CONFIG.DATA_START_ROW, sheet.getLastRow() + 1);
+  }
+  sheet.getRange(rowNumber, 1, 1, VOCABULARY_IMPORT_HEADERS.length).setValues(values);
+  return rowNumber;
+}
+
+function getVocabularyImportBatchResult_(batchKey) {
+  const parts = String(batchKey || '').split(':');
+  if (parts.length !== 2) throw new Error('Vocabulary import batch key is invalid.');
+  const sheet = getVocabularyImportBatchSheet_();
+  const row = findVocabularyImportBatchRow_(sheet, parts[0], Number(parts[1]));
+  const saved = readVocabularyImportBatchState_(sheet, row);
+  if (!saved || saved.status !== 'COMPLETE' || !saved.state.result) {
+    throw new Error('Completed vocabulary import batch result is unavailable.');
+  }
+  return Object.assign({}, saved.state.result, { batch_status: 'complete' });
+}
+
+function vocabularyImportError_(item, status, reason) {
+  return {
+    row_number: Number(item && item.row_number) || 0,
+    word: String(item && item.word || '').trim(),
+    language: String(item && item.language || '').trim().toUpperCase(),
+    status: status,
+    reason: reason
+  };
+}
+
+function vocabularyRowsForImport_(headers, records) {
+  return records.map(item => headers.map(header =>
+    item[header] !== undefined ? item[header] : ''
+  ));
+}
+
+function bulkImportVocabularyBatch_(payload) {
+  const startedAt = Date.now();
+  const timings = {};
+  const batchNumber = Number(payload && payload.batch_number) || 0;
+  const itemCount = Array.isArray(payload && payload.items) ? payload.items.length : 0;
+  logPerformance_('[VOCABULARY-IMPORT]', {
+    stage: 'request_received',
+    batch_number: batchNumber,
+    item_count: itemCount
+  });
+  try {
+    return bulkImportVocabularyBatchImpl_(payload, timings);
+  } finally {
+    timings.total = Date.now() - startedAt;
+    logVocabularyTiming_('bulkImportVocabularyBatch', timings);
+    logPerformance_('[VOCABULARY-IMPORT]', {
+      stage: 'response_returned',
+      batch_number: batchNumber,
+      item_count: itemCount,
+      durations_ms: timings
+    });
+  }
+}
+
+function bulkImportVocabularyBatchImpl_(payload, timings) {
+  const importId = validateRequestId_(payload.import_id);
+  const batchNumber = Number(payload.batch_number);
+  const totalRows = Number(payload.total_rows);
+  const items = payload.items;
+
+  const validationStartedAt = Date.now();
+  if (!importId) throw new Error('import_id must be a UUID.');
+  if (!Number.isInteger(batchNumber) || batchNumber < 1 ||
+      batchNumber > Math.ceil(VOCABULARY_IMPORT_CONFIG.MAX_ROWS / VOCABULARY_IMPORT_CONFIG.BATCH_SIZE)) {
+    throw new Error('batch_number is invalid.');
+  }
+  if (!Number.isInteger(totalRows) || totalRows < 1 || totalRows > VOCABULARY_IMPORT_CONFIG.MAX_ROWS) {
+    throw new Error('CSV row limit exceeded.');
+  }
+  if (!Array.isArray(items) || items.length < 1 ||
+      items.length > VOCABULARY_IMPORT_CONFIG.BATCH_SIZE || totalRows < items.length) {
+    throw new Error('Vocabulary batch size is invalid.');
+  }
+
+  const payloadHash = fingerprintRequest_('bulkImportVocabularyBatch', {
+    import_id: importId,
+    batch_number: batchNumber,
+    total_rows: totalRows,
+    items: items
+  });
+  timings.request_validation = Date.now() - validationStartedAt;
+  const batchSheet = getVocabularyImportBatchSheet_();
+  let vocabularyData = null;
+  let batchRow = findVocabularyImportBatchRow_(batchSheet, importId, batchNumber);
+  let saved = readVocabularyImportBatchState_(batchSheet, batchRow);
+
+  if (saved && saved.payloadHash !== payloadHash) {
+    throw new Error('Batch identity was already used with a different payload.');
+  }
+  if (saved && saved.status === 'COMPLETE') {
+    return Object.assign({}, saved.state.result, { batch_status: 'complete' });
+  }
+  if (saved && saved.status !== 'PREPARED') {
+    throw new Error('Vocabulary import batch state is invalid.');
+  }
+  if (batchNumber > 1) {
+    const previousRow = findVocabularyImportBatchRow_(batchSheet, importId, batchNumber - 1);
+    const previousBatch = readVocabularyImportBatchState_(batchSheet, previousRow);
+    if (!previousBatch || previousBatch.status !== 'COMPLETE') {
+      throw new Error('Vocabulary import batches must be processed sequentially.');
+    }
+  }
+
+  let state;
+  let createdAt = saved ? null : now_();
+  if (saved) {
+    state = saved.state;
+  } else {
+    const existingReadStartedAt = Date.now();
+    vocabularyData = readVocabularySheet_('vocabularies');
+    timings.existing_vocabulary_read = Date.now() - existingReadStartedAt;
+    const duplicateLookupStartedAt = Date.now();
+    const storedVocabularies = vocabularyData.rows.map(item => item.record);
+    const existingKeys = Object.create(null);
+    storedVocabularies.forEach(record => {
+      existingKeys[vocabularyImportKey_(record.language, record.word)] = true;
+    });
+    timings.duplicate_lookup_build = Date.now() - duplicateLookupStartedAt;
+
+    state = { validCount: 0, errors: [], planned: [] };
+    const fileKeys = Object.create(null);
+    let validationDuration = 0;
+    let duplicateDuration = 0;
+    const planningStartedAt = Date.now();
+    items.forEach(item => {
+      let data;
+      const rowValidationStartedAt = Date.now();
+      try {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          throw new Error('Vocabulary row must be an object.');
+        }
+        if (!Number.isInteger(Number(item.row_number)) || Number(item.row_number) < 2) {
+          throw new Error('CSV row number is invalid.');
+        }
+        data = validateVocabularyInput_({
+          language: item.language,
+          word: item.word,
+          part_of_speech: item.part_of_speech,
+          definition: item.definition,
+          synonyms: item.synonyms === undefined || item.synonyms === null
+            ? []
+            : item.synonyms,
+          example_sentence: item.example_sentence
+        });
+      } catch (error) {
+        state.errors.push(vocabularyImportError_(
+          item,
+          'failed_validation',
+          error.message || 'Vocabulary row is invalid.'
+        ));
+        return;
+      } finally {
+        validationDuration += Date.now() - rowValidationStartedAt;
+      }
+
+      state.validCount++;
+      const key = vocabularyImportKey_(data.language, data.word);
+      const duplicateRowStartedAt = Date.now();
+      if (existingKeys[key] || fileKeys[key]) {
+        state.errors.push(vocabularyImportError_(item, 'skipped_duplicate', 'Duplicate vocabulary'));
+        duplicateDuration += Date.now() - duplicateRowStartedAt;
+        return;
+      }
+      duplicateDuration += Date.now() - duplicateRowStartedAt;
+      fileKeys[key] = true;
+      const vocabularyId = newId_();
+      const created = now_();
+      state.planned.push({
+        row_number: Number(item.row_number),
+        vocabulary_id: vocabularyId,
+        key: key,
+        data: data,
+        vocabulary: {
+          vocabulary_id: vocabularyId,
+          language: data.language,
+          word: data.word,
+          part_of_speech: data.part_of_speech,
+          definition: data.definition,
+          example_sentence: data.example_sentence,
+          created_at: created,
+          updated_at: created
+        },
+        synonyms: data.synonyms.map((synonym, index) => ({
+          synonym_id: newId_(),
+          vocabulary_id: vocabularyId,
+          synonym: synonym,
+          sort_order: index + 1,
+          created_at: created
+        }))
+      });
+    });
+    timings.vocabulary_validation = validationDuration;
+    timings.duplicate_check = duplicateDuration;
+    timings.plan_creation = Math.max(
+      0,
+      Date.now() - planningStartedAt - validationDuration - duplicateDuration
+    );
+
+    const prepareStartedAt = Date.now();
+    batchRow = writeVocabularyImportBatchState_(
+      batchSheet,
+      batchRow,
+      importId,
+      batchNumber,
+      payloadHash,
+      'PREPARED',
+      state,
+      createdAt
+    );
+    timings.prepare_batch = Date.now() - prepareStartedAt;
+  }
+
+  if (!vocabularyData) {
+    const existingReadStartedAt = Date.now();
+    vocabularyData = readVocabularySheet_('vocabularies');
+    timings.existing_vocabulary_read = Date.now() - existingReadStartedAt;
+  }
+  const storedVocabularies = vocabularyData.rows.map(item => item.record);
+  const storedById = Object.create(null);
+  const storedKeys = Object.create(null);
+  storedVocabularies.forEach(record => {
+    const id = String(record.vocabulary_id || '');
+    storedById[id] = true;
+    storedKeys[vocabularyImportKey_(record.language, record.word)] = id;
+  });
+  const synonymReadStartedAt = Date.now();
+  const synonymData = readVocabularySheet_('vocabularySynonyms');
+  const storedSynonyms = synonymData.rows.map(item => item.record);
+  timings.existing_synonym_read = Date.now() - synonymReadStartedAt;
+  const storedSynonymIds = Object.create(null);
+  storedSynonyms.forEach(record => { storedSynonymIds[String(record.synonym_id || '')] = true; });
+
+  const vocabularySheet = vocabularyData.sheet;
+  const vocabularyHeaders = vocabularyData.headers;
+  const synonymSheet = synonymData.sheet;
+  const synonymHeaders = synonymData.headers;
+  const vocabularyRows = [];
+  const synonymRows = [];
+  const importedRows = [];
+
+  const duplicateRecheckStartedAt = Date.now();
+  state.planned.forEach(plan => {
+    const storedId = storedKeys[plan.key];
+    if (storedId && storedId !== plan.vocabulary_id) {
+      state.errors.push(vocabularyImportError_(
+        { row_number: plan.row_number, word: plan.data.word, language: plan.data.language },
+        'skipped_duplicate',
+        'Duplicate vocabulary'
+      ));
+      return;
+    }
+
+    if (!storedById[plan.vocabulary_id]) {
+      vocabularyRows.push(vocabularyRowsForImport_(vocabularyHeaders, [plan.vocabulary])[0]);
+      storedById[plan.vocabulary_id] = true;
+      storedKeys[plan.key] = plan.vocabulary_id;
+    }
+    plan.synonyms.forEach(synonym => {
+      if (!storedSynonymIds[synonym.synonym_id]) {
+        synonymRows.push(synonymHeaders.map(header =>
+          synonym[header] !== undefined ? synonym[header] : ''
+        ));
+        storedSynonymIds[synonym.synonym_id] = true;
+      }
+    });
+    importedRows.push({
+      row_number: plan.row_number,
+      word: plan.data.word,
+      language: plan.data.language,
+      status: 'imported',
+      reason: ''
+    });
+  });
+  timings.duplicate_recheck = Date.now() - duplicateRecheckStartedAt;
+
+  const vocabularyWriteStartedAt = Date.now();
+  if (vocabularyRows.length) {
+    const startRow = Math.max(CONFIG.DATA_START_ROW, vocabularySheet.getLastRow() + 1);
+    vocabularySheet.getRange(startRow, 1, vocabularyRows.length, vocabularyHeaders.length)
+      .setValues(vocabularyRows);
+  }
+  timings.vocabulary_write = Date.now() - vocabularyWriteStartedAt;
+
+  const synonymWriteStartedAt = Date.now();
+  if (synonymRows.length) {
+    const startRow = Math.max(CONFIG.DATA_START_ROW, synonymSheet.getLastRow() + 1);
+    synonymSheet.getRange(startRow, 1, synonymRows.length, synonymHeaders.length)
+      .setValues(synonymRows);
+  }
+  timings.synonym_write = Date.now() - synonymWriteStartedAt;
+  const flushStartedAt = Date.now();
+  SpreadsheetApp.flush();
+  timings.flush = Date.now() - flushStartedAt;
+
+  const responseBuildStartedAt = Date.now();
+  const allErrors = state.errors.slice().sort((a, b) => a.row_number - b.row_number);
+  const result = {
+    import_id: importId,
+    batch_number: batchNumber,
+    batch_key: importId + ':' + batchNumber,
+    batch_status: 'complete',
+    total_received: items.length,
+    total_valid: state.validCount,
+    total_imported: importedRows.length,
+    total_skipped: allErrors.filter(item => item.status === 'skipped_duplicate').length,
+    total_failed: allErrors.filter(item => item.status === 'failed_validation' || item.status === 'failed_processing').length,
+    errors: allErrors
+  };
+  state.result = result;
+  writeVocabularyImportBatchState_(
+    batchSheet,
+    batchRow,
+    importId,
+    batchNumber,
+    payloadHash,
+    'COMPLETE',
+    state,
+    createdAt
+  );
+  timings.response_build_and_ledger = Date.now() - responseBuildStartedAt;
+  return result;
+}
+
+function getVocabularyImportBatchStatus_(payload) {
+  const startedAt = Date.now();
+  const importId = validateRequestId_(payload && payload.import_id);
+  const batchNumber = Number(payload && payload.batch_number);
+  if (!importId) throw new Error('import_id must be a UUID.');
+  if (!Number.isInteger(batchNumber) || batchNumber < 1 ||
+      batchNumber > Math.ceil(VOCABULARY_IMPORT_CONFIG.MAX_ROWS / VOCABULARY_IMPORT_CONFIG.BATCH_SIZE)) {
+    throw new Error('batch_number is invalid.');
+  }
+
+  const sheet = getSpreadsheet_().getSheetByName(VOCABULARY_IMPORT_CONFIG.BATCH_SHEET);
+  if (!sheet) {
+    return { import_id: importId, batch_number: batchNumber, batch_status: 'not_found' };
+  }
+  const row = findVocabularyImportBatchRow_(sheet, importId, batchNumber);
+  const saved = readVocabularyImportBatchState_(sheet, row);
+  const batchStatus = saved
+    ? (saved.status === 'COMPLETE' ? 'complete' : 'prepared')
+    : 'not_found';
+  const response = {
+    import_id: importId,
+    batch_number: batchNumber,
+    batch_status: batchStatus
+  };
+  if (batchStatus === 'complete') {
+    if (!saved.state.result) throw new Error('Completed vocabulary import result is unavailable.');
+    response.result = Object.assign({}, saved.state.result, { batch_status: 'complete' });
+  }
+  logPerformance_('[VOCABULARY-IMPORT]', {
+    stage: 'status_checked',
+    batch_number: batchNumber,
+    batch_status: batchStatus,
+    duration_ms: Date.now() - startedAt
+  });
+  return response;
 }
 
 function deleteVocabularyIfExists_(vocabularyId) {

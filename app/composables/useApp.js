@@ -1,5 +1,7 @@
 import { computed, toRefs, watch } from 'vue'
 
+const appDataInFlight = new WeakMap()
+const APP_DATA_TIMEOUT_MS = 35000
 const SUBTEST_CODES = ['PU', 'PPU', 'PBM', 'PK', 'LBI', 'LBE', 'PM']
 const TAB_PATHS = {
   beranda: '/',
@@ -116,12 +118,14 @@ function mapData(data) {
 }
 
 export function useApp() {
+  const nuxtApp = useNuxtApp()
   const state = useState('ichigo-app-state', emptyState)
   const currentRoute = useRoute()
   const initialized = useState('ichigo-app-initialized', () => false)
   const isLoadingSkeleton = useState('ichigo-app-loading', () => true)
   const isRefreshing = useState('ichigo-app-refreshing', () => false)
   const dataError = useState('ichigo-app-error', () => '')
+  const canRetryDataError = useState('ichigo-app-can-retry', () => false)
   const refreshError = useState('ichigo-app-refresh-error', () => '')
   const loadRequestId = useState('ichigo-app-load-request', () => 0)
   const pendingRequestIds = useState('ichigo-pending-request-ids', () => ({}))
@@ -218,23 +222,51 @@ export function useApp() {
     pendingRequestIds.value = next
   }
 
-  async function loadData() {
+  async function performLoadData() {
     const requestId = ++loadRequestId.value
     const initialLoad = !initialized.value
+    const requestStartedAt = Date.now()
     if (initialLoad) dataError.value = ''
     else refreshError.value = ''
+    canRetryDataError.value = false
     isLoadingSkeleton.value = initialLoad
     isRefreshing.value = !initialLoad
     try {
-      const data = await $fetch('/api/app-data', { timeout: 30000 })
+      const fetchStartedAt = Date.now()
+      const data = await $fetch('/api/app-data', { timeout: APP_DATA_TIMEOUT_MS })
+      const fetchDuration = Date.now() - fetchStartedAt
       if (requestId !== loadRequestId.value) return false
-      Object.assign(state.value, mapData(data))
+      const mappingStartedAt = Date.now()
+      const mappedData = mapData(data)
+      const mappingDuration = Date.now() - mappingStartedAt
+      Object.assign(state.value, mappedData)
       initialized.value = true
       dataError.value = ''
       refreshError.value = ''
+      canRetryDataError.value = false
+      console.info('[APP-DATA-CLIENT]', JSON.stringify({
+        status: 'success',
+        total_duration_ms: Date.now() - requestStartedAt,
+        fetch_duration_ms: fetchDuration,
+        mapping_duration_ms: mappingDuration,
+        counts: {
+          applications: data.applications.length,
+          tryouts: data.tryouts.length,
+          sessions: data.sessions.length,
+          activity_types: data.activityTypes.length,
+          schedules: data.schedules.length
+        }
+      }))
       return true
     } catch (error) {
       if (requestId !== loadRequestId.value) return false
+      const statusCode = Number(error?.statusCode || error?.status || error?.response?.status)
+      canRetryDataError.value = !statusCode || [408, 429, 502, 503, 504].includes(statusCode)
+      console.warn('[APP-DATA-CLIENT]', JSON.stringify({
+        status: 'error',
+        total_duration_ms: Date.now() - requestStartedAt,
+        status_code: statusCode || null
+      }))
       const message = error?.data?.statusMessage || error?.statusMessage || error?.message || 'Data gagal dimuat.'
       if (initialLoad) dataError.value = message
       else refreshError.value = message
@@ -247,11 +279,23 @@ export function useApp() {
     }
   }
 
+  function loadData() {
+    const existing = appDataInFlight.get(nuxtApp)
+    if (existing) return existing
+
+    let request
+    request = performLoadData().finally(() => {
+      if (appDataInFlight.get(nuxtApp) === request) appDataInFlight.delete(nuxtApp)
+    })
+    appDataInFlight.set(nuxtApp, request)
+    return request
+  }
+
   async function mutate(action, params) {
     try {
       const response = await requestMutation(action, params)
-      applyMutationResult(action, params, response)
-      await loadData()
+      const applied = applyMutationResult(action, params, response)
+      if (!applied) await loadData()
       return true
     } catch (error) {
       const message = error?.data?.statusMessage || error?.statusMessage || error?.message || 'Perubahan gagal disimpan.'
@@ -286,12 +330,12 @@ export function useApp() {
         ...state.value.sessions.filter((item) => item.id !== saved.id),
         saved,
       ]
-      return
+      return true
     }
 
     if (action === 'deleteSession') {
       state.value.sessions = state.value.sessions.filter((item) => item.id !== params.session_id)
-      return
+      return true
     }
 
     if (action === 'saveTryout' && response?.tryout_id) {
@@ -315,12 +359,12 @@ export function useApp() {
         ...state.value.tryouts.filter((item) => item.id !== saved.id),
         saved,
       ]
-      return
+      return true
     }
 
     if (action === 'deleteTryout') {
       state.value.tryouts = state.value.tryouts.filter((item) => item.id !== params.tryout_id)
-      return
+      return true
     }
 
     if (action === 'saveApplication' && response?.application_id) {
@@ -343,7 +387,7 @@ export function useApp() {
           applicationColor: application?.colorHex,
         }
       })
-      return
+      return true
     }
 
     if (action === 'deleteApplication') {
@@ -355,12 +399,14 @@ export function useApp() {
           ? { ...tryout, applicationName: undefined, applicationColor: undefined }
           : tryout
       ))
-      return
+      return true
     }
 
     if (action === 'saveSettings' && response) {
       state.value.settings = mapSettings(response)
+      return true
     }
+    return false
   }
 
   function rebuildScheduleIndex() {
@@ -500,7 +546,6 @@ export function useApp() {
           rebuildScheduleIndex()
         }
       }
-      await loadData()
       pushToast({ type: 'success', title: 'Jadwal Tersimpan', subtitle: 'Perubahan jadwal tersimpan di database.' })
       return true
     } catch (error) {
@@ -530,6 +575,7 @@ export function useApp() {
     ...fields,
     initialized,
     dataError,
+    canRetryDataError,
     route,
     activeTab,
     navigateTab,

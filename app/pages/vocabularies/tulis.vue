@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ArrowLeft } from '@lucide/vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import VocabularyForm from '~/components/vocabulary/VocabularyForm.vue'
+import VocabularyCsvImport from '~/components/vocabulary/VocabularyCsvImport.vue'
 import { useApp } from '~/composables/useApp'
 
 const route = useRoute()
@@ -12,13 +13,13 @@ const vocabularyRevision = useState('personal-vocabulary-revision', () => 0)
 const vocabularyId = computed(() => typeof route.query.vocabulary_id === 'string' ? route.query.vocabulary_id : '')
 const isEditing = computed(() => Boolean(vocabularyId.value))
 const form = ref(null)
+const entryMode = ref('manual')
 const initialValue = ref(null)
 const loading = ref(Boolean(vocabularyId.value))
 const saving = ref(false)
 const saveError = ref('')
 const unsavedDialog = ref(false)
 let pendingNavigation = null
-let bypassDirtyGuard = false
 
 onMounted(async () => {
   if (!isEditing.value) {
@@ -35,16 +36,11 @@ onMounted(async () => {
   }
 })
 
-onBeforeRouteLeave((to, from, next) => {
-  if (bypassDirtyGuard) {
-    bypassDirtyGuard = false
-    return next()
-  }
-  if (!form.value?.dirty || saving.value) return next()
-  pendingNavigation = () => next()
-  // block the navigation until the user chooses
-  next(false)
+onBeforeRouteLeave((to) => {
+  if (!form.value?.dirty || saving.value) return
+  pendingNavigation = to.fullPath
   unsavedDialog.value = true
+  return false
 })
 
 function beforeUnload(event) {
@@ -64,11 +60,10 @@ function discardChanges() {
   unsavedDialog.value = false
   const navigation = pendingNavigation
   pendingNavigation = null
+  form.value?.resetDirty()
   if (navigation) {
-    bypassDirtyGuard = true
-    navigation()
+    void router.push(navigation)
   } else {
-    bypassDirtyGuard = true
     router.back()
   }
 }
@@ -91,7 +86,6 @@ async function save(payload) {
     }
     vocabularyRevision.value++
     form.value.resetDirty()
-    bypassDirtyGuard = true
     pushToast({ type: 'success', title: 'Kosakata Tersimpan', subtitle: 'Kosakata berhasil disimpan.' })
     await navigateTo('/vocabularies')
   } catch (error) {
@@ -99,6 +93,11 @@ async function save(payload) {
   } finally {
     saving.value = false
   }
+}
+
+function onImportDone() {
+  vocabularyRevision.value++
+  pushToast({ type: 'success', title: 'Import Vocabulary Selesai', subtitle: 'Data yang dikonfirmasi backend telah diperbarui.' })
 }
 </script>
 
@@ -111,11 +110,16 @@ async function save(payload) {
     <header class="mb-4">
       <span class="mb-1 block text-[9px] font-bold uppercase tracking-[0.14em] text-primary">{{ isEditing ? 'Perbarui Kamus' : 'Kosakata Baru' }}</span>
       <h1 class="font-condensed text-[30px] font-extrabold uppercase leading-none tracking-tight text-ink">{{ isEditing ? 'Ubah Kosakata' : 'Tambah Kosakata' }}</h1>
-      <p class="mt-1 text-sm text-ink-muted">Catat kata atau frasa yang ingin kamu ingat.</p>
+      <p class="mt-1 text-sm text-ink-muted">{{ isEditing ? 'Perbarui kata atau frasa yang ingin kamu ingat.' : 'Tambahkan satu vocabulary atau impor banyak vocabulary sekaligus.' }}</p>
     </header>
     <section v-if="loading" class="rounded-xl border-2 border-ink bg-surface p-5 text-sm text-ink-muted manga-shadow">Membuka kosakata...</section>
     <section v-else-if="saveError && isEditing && !initialValue" class="rounded-xl border-2 border-ink bg-surface p-5 manga-shadow"><p class="font-bold text-manga-red-dark">Kosakata tidak dapat dibuka.</p><p class="mt-1 text-sm text-ink-muted">{{ saveError }}</p></section>
-    <VocabularyForm v-else-if="initialValue" ref="form" :initial-value="initialValue" :saving="saving" :save-error="saveError" @save="save" @cancel="requestExit" />
+    <div v-if="!isEditing && initialValue" class="mb-4 grid grid-cols-2 gap-2 rounded-xl border-2 border-ink bg-surface p-1.5 manga-shadow-sm" aria-label="Metode tambah vocabulary">
+      <button type="button" class="h-10 rounded-lg border font-condensed text-sm font-bold uppercase tracking-wide" :class="entryMode === 'manual' ? 'border-ink bg-primary text-on-primary manga-shadow-sm' : 'border-transparent bg-paper text-ink-muted'" :aria-pressed="entryMode === 'manual'" @click="entryMode = 'manual'">Manual Input</button>
+      <button type="button" class="h-10 rounded-lg border font-condensed text-sm font-bold uppercase tracking-wide" :class="entryMode === 'csv' ? 'border-ink bg-primary text-on-primary manga-shadow-sm' : 'border-transparent bg-paper text-ink-muted'" :aria-pressed="entryMode === 'csv'" @click="entryMode = 'csv'">Import CSV</button>
+    </div>
+    <VocabularyForm v-if="initialValue" v-show="isEditing || entryMode === 'manual'" ref="form" :initial-value="initialValue" :saving="saving" :save-error="saveError" @save="save" @cancel="requestExit" />
+    <VocabularyCsvImport v-if="!isEditing && initialValue" v-show="entryMode === 'csv'" @imported="onImportDone" />
     <div v-if="unsavedDialog" class="fixed inset-0 z-[60] flex items-center justify-center bg-ink/60 p-4" role="dialog" aria-modal="true" @click="continueEditing">
       <div class="w-full max-w-sm rounded-xl border-2 border-ink bg-surface p-5 manga-shadow-lg" @click.stop>
         <h2 class="font-bebas text-xl uppercase text-primary">Buang perubahan?</h2>

@@ -27,10 +27,14 @@ const sheetOpen = ref(false)
 const deleting = ref(false)
 const detailLoading = ref(false)
 const detailError = ref('')
+const alphabetStickySection = ref(null)
+const vocabularyList = ref(null)
+let alphabetEntries = []
 let searchTimer
 let loadSequence = 0
 let detailRequestSequence = 0
-let alphabetObserver
+let alphabetScrollFrame
+let alphabetResizeFrame
 const touchStartY = ref(0)
 const observedRevision = ref(vocabularyRevision.value)
 
@@ -55,6 +59,7 @@ async function loadData({ keepItems = false } = {}) {
   loadPage.value = 0
   loadPageTotal.value = 0
   errorMessage.value = ''
+  let shouldSetupAlphabetTracking = false
   try {
     const first = await $fetch('/api/vocabularies', {
       query: { language: language.value, search: search.value, page: 1, per_page: perPage, sort: 'word' },
@@ -76,13 +81,13 @@ async function loadData({ keepItems = false } = {}) {
     }
     if (sequence !== loadSequence) return
     items.value = allItems
+    alphabetEntries = []
     alphabetCounts.value = first.alphabet_counts || {}
     totalItems.value = first.total_items || 0
     totalPages.value = totalPagesAvailable
-    await nextTick()
-    setupAlphabetObserver()
     window.scrollTo({ top: 0, behavior: 'auto' })
-    activeLetter.value = groups.value[0]?.letter || ''
+    activeLetter.value = groups.value.find(group => /^[A-Z]$/.test(group.letter))?.letter || ''
+    shouldSetupAlphabetTracking = true
   } catch (error) {
     if (error?.name === 'AbortError') return
     errorMessage.value = error?.data?.statusMessage || error?.statusMessage || error?.message || 'Kosakata gagal dimuat.'
@@ -90,13 +95,18 @@ async function loadData({ keepItems = false } = {}) {
     if (sequence === loadSequence) {
       loading.value = false
       searching.value = false
+      if (shouldSetupAlphabetTracking) {
+        await nextTick()
+        setupAlphabetScrollTracking()
+      }
     }
   }
 }
 
 onBeforeUnmount(() => {
   clearTimeout(searchTimer)
-  alphabetObserver?.disconnect()
+  cancelAnimationFrame(alphabetScrollFrame)
+  cancelAnimationFrame(alphabetResizeFrame)
   loadSequence++
 })
 
@@ -126,10 +136,14 @@ onMounted(async () => {
     openDetailById(directDetailId.trim())
   }
   window.addEventListener('keydown', handleEscape)
+  window.addEventListener('scroll', scheduleAlphabetScrollUpdate, { passive: true })
+  window.addEventListener('resize', scheduleAlphabetPositionRefresh, { passive: true })
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleEscape)
+  window.removeEventListener('scroll', scheduleAlphabetScrollUpdate)
+  window.removeEventListener('resize', scheduleAlphabetPositionRefresh)
 })
 
 watch([vocabularyRevision, () => route.path], ([revision, path]) => {
@@ -162,7 +176,6 @@ function chooseLetter(letter) {
   }
   if (!target) return
 
-  activeLetter.value = target
   nextTick(() => {
     document.getElementById(`letter-${target}`)?.scrollIntoView({
       behavior: 'smooth',
@@ -174,29 +187,61 @@ function hasLetter(letter) {
   return groups.value.some(group => group.letter === letter)
 }
 
-function setupAlphabetObserver() {
-  alphabetObserver?.disconnect()
-  if (!('IntersectionObserver' in window)) return
+function setupAlphabetScrollTracking() {
+  const elements = Array.from(
+    vocabularyList.value?.querySelectorAll('[data-vocabulary-letter]') || [],
+  )
+  alphabetEntries = elements
+    .map(element => {
+      const rect = element.getBoundingClientRect()
+      return {
+        letter: element.dataset.vocabularyLetter,
+        top: rect.top + window.scrollY,
+        bottom: rect.bottom + window.scrollY,
+      }
+    })
+    .filter(entry => /^[A-Z]$/.test(entry.letter))
 
-  alphabetObserver = new IntersectionObserver(entries => {
-    const visible = entries
-      .filter(entry => entry.isIntersecting)
-      .map(entry => ({
-        letter: entry.target.id.replace('letter-', ''),
-        top: entry.target.getBoundingClientRect().top,
-      }))
-      .sort((a, b) => Math.abs(a.top - 180) - Math.abs(b.top - 180))
+  if (!alphabetEntries.length) {
+    activeLetter.value = ''
+    return
+  }
 
-    if (visible[0]) activeLetter.value = visible[0].letter
-  }, {
-    root: null,
-    rootMargin: '-150px 0px -55% 0px',
-    threshold: [0, 0.1, 0.5, 1],
-  })
+  updateActiveLetterFromScroll()
+}
+function updateActiveLetterFromScroll() {
+  alphabetScrollFrame = undefined
+  if (!alphabetEntries.length) return
 
-  groups.value.forEach(group => {
-    const element = document.getElementById(`letter-${group.letter}`)
-    if (element) alphabetObserver.observe(element)
+  const stickyRect = alphabetStickySection.value?.getBoundingClientRect()
+  const stickyBottom = stickyRect && stickyRect.top <= 0 && stickyRect.bottom > 0
+    ? stickyRect.bottom
+    : 0
+  const readingLine = window.scrollY + stickyBottom
+  const viewportBottom = window.scrollY + window.innerHeight
+
+  let low = 0
+  let high = alphabetEntries.length
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2)
+    if (alphabetEntries[middle].bottom <= readingLine) low = middle + 1
+    else high = middle
+  }
+
+  const entry = alphabetEntries[low]
+  if (entry && entry.top < viewportBottom && activeLetter.value !== entry.letter) {
+    activeLetter.value = entry.letter
+  }
+}
+function scheduleAlphabetScrollUpdate() {
+  if (alphabetScrollFrame !== undefined) return
+  alphabetScrollFrame = requestAnimationFrame(updateActiveLetterFromScroll)
+}
+function scheduleAlphabetPositionRefresh() {
+  if (alphabetResizeFrame !== undefined) cancelAnimationFrame(alphabetResizeFrame)
+  alphabetResizeFrame = requestAnimationFrame(() => {
+    alphabetResizeFrame = undefined
+    setupAlphabetScrollTracking()
   })
 }
 function openDetail(item) {
@@ -300,8 +345,11 @@ async function deleteSelected() {
         await $fetch(`/api/vocabularies/${encodeURIComponent(selected.value.vocabulary_id)}`, { method: 'DELETE', body: { request_id: crypto.randomUUID?.() || undefined } })
         const deletedId = String(selected.value.vocabulary_id)
         items.value = items.value.filter(item => String(item.vocabulary_id) !== deletedId)
+        alphabetEntries = []
         totalItems.value = Math.max(0, totalItems.value - 1)
         totalPages.value = Math.ceil(totalItems.value / perPage)
+        await nextTick()
+        setupAlphabetScrollTracking()
         vocabularyRevision.value++
         pushToast({ type: 'success', title: 'Kosakata Dihapus', subtitle: 'Kosakata telah dihapus.' })
         closeSheet()
@@ -361,7 +409,7 @@ function endSwipe(event) {
       <span class="rotate-[-3deg] rounded-sm border-b border-ink/50 bg-manga-red-soft px-2 py-1 text-[9px] font-bold text-manga-red-dark">合格必勝</span>
     </div>
 
-    <section class="sticky top-0 z-20 -mx-4 mb-4 bg-paper/95 px-4 py-2 backdrop-blur md:mx-0 md:rounded-lg md:border md:border-ink/15 md:p-2">
+    <section ref="alphabetStickySection" class="sticky top-0 z-20 -mx-4 mb-4 bg-paper/95 px-4 py-2 backdrop-blur md:mx-0 md:rounded-lg md:border md:border-ink/15 md:p-2">
       <div class="grid grid-cols-2 rounded-md bg-surface-container-high p-1">
         <button v-for="option in [['EN', 'ENGLISH'], ['ID', 'INDONESIA']]" :key="option[0]" type="button" class="h-10 rounded-md border text-xs font-bold uppercase transition-colors" :class="language === option[0] ? 'border-2 border-ink bg-primary text-on-primary shadow-[2px_2px_0_#171717]' : 'border-transparent bg-transparent text-ink-muted'" @click="changeLanguage(option[0])">{{ option[1] }}</button>
       </div>
@@ -390,14 +438,14 @@ function endSwipe(event) {
       <p class="mt-1 text-sm text-ink-muted">{{ search ? 'Coba kata atau sinonim lain.' : 'Tambahkan kata pertama untuk mulai mengumpulkannya.' }}</p>
     </section>
 
-    <div v-else class="relative pr-8">
+    <div v-else ref="vocabularyList" class="relative pr-8">
       <div v-for="group in groups" :key="group.letter" :id="`letter-${group.letter}`" class="scroll-mt-36">
         <div class="mb-2 mt-4 flex items-end gap-2">
           <h2 class="flex h-9 min-w-9 items-center justify-center rounded-md border-2 border-ink bg-ink px-2 font-bebas text-[24px] leading-none text-white shadow-[2px_2px_0_#D94A50]">{{ group.letter }}</h2>
           <span class="mb-1 h-px flex-1 bg-ink/15"></span>
           <span class="text-[9px] font-bold uppercase text-ink-muted">{{ group.items.length }} KATA</span>
         </div>
-        <button v-for="item in group.items" :key="item.vocabulary_id" type="button" class="group mb-2 flex w-full items-center gap-3 rounded-[9px] border border-ink/15 bg-surface px-3 py-3 text-left shadow-[1px_2px_0_rgba(23,23,23,.9)] transition-colors hover:bg-manga-red-soft/20" @click="openDetail(item)">
+        <button v-for="item in group.items" :key="item.vocabulary_id" :data-vocabulary-letter="group.letter" type="button" class="group mb-2 flex w-full items-center gap-3 rounded-[9px] border border-ink/15 bg-surface px-3 py-3 text-left shadow-[1px_2px_0_rgba(23,23,23,.9)] transition-colors hover:bg-manga-red-soft/20" @click="openDetail(item)">
           <span class="min-w-0 flex-1">
             <span class="block font-bebas text-[21px] leading-none tracking-[0.025em] text-ink">{{ item.word }}</span>
             <span class="mt-1 block line-clamp-2 text-[13px] leading-[1.35] text-ink-muted">{{ item.definition }}</span>

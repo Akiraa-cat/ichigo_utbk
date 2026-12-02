@@ -1,0 +1,7 @@
+language,word,part_of_speech,definition,synonyms,example_sentence
+EN,Abundant,ADJ,"Already exists in tes1.csv; should be rejected as duplicate.","Plentiful; Ample","This row should fail because Abundant already exists."
+EN,Acquire,VERB,"Duplicate from tes25.csv.","Obtain; Gain","This row should fail because Acquire already exists."
+EN,acquire,VERB,"Same word with different capitalization.","Obtain; Gain","This row should also fail as a case-insensitive duplicate."
+EN,UniqueTest,ADJ,"A unique vocabulary that should be imported successfully.","Original; Distinct","This vocabulary should be imported."
+EN,UniqueTest,ADJ,"Duplicate within the same CSV file.","Original; Distinct","This row should fail as a duplicate."
+EN,Validate,VERB,"To check whether something is correct.","Check; Confirm","Please validate the results."
